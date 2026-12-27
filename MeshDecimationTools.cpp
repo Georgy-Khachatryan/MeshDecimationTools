@@ -8,6 +8,7 @@
 // References:
 // - Michael Herf. 2001. Radix Tricks. https://stereopsis.com/radix.html
 // - P. Ganestam, R. Barringer, M. Doggett, and T. Akenine-Möller. 2015. Bonsai: Rapid Bounding Volume Hierarchy Generation using Mini Trees.
+// - JACOB HAYDEL, ANDREW KENSLER, ERIK BRUNVAND, CEM YUKSEL. 2026. Memory-Efficient Bounding Volume Hierarchies with Merged Nodes for Hardware Ray Tracing.
 //
 
 namespace MeshDecimationToolsInternal
@@ -157,7 +158,12 @@ struct MdtiMeshletBuildResult {
 	u32 vertex_indices_count = 0;
 };
 
-static void RadixSortComputePrefixSum(u32* prefix_sum_begin, u32* prefix_sum_end) {
+struct MdtiMeshletBuildTriangleRange {
+	u32 offset = 0;
+	u32 count  = 0;
+};
+
+static void MdtiRadixSortComputePrefixSum(u32* prefix_sum_begin, u32* prefix_sum_end) {
 	u32 prefix_sum = 0;
 	for (; prefix_sum_begin != prefix_sum_end; prefix_sum_begin += 1) {
 		u32 count = *prefix_sum_begin;
@@ -166,14 +172,14 @@ static void RadixSortComputePrefixSum(u32* prefix_sum_begin, u32* prefix_sum_end
 	}
 }
 
-static void RadixSortFirstPass(u32* codes, u32* result_order, u32* prefix_sum, u32 count) {
+static void MdtiRadixSortFirstPass(u32* codes, u32* result_order, u32* prefix_sum, u32 count) {
 	for (u32 i = 0; i < count; i += 1) {
 		u32 new_index = prefix_sum[codes[i] & 0x7FF]++;
 		result_order[new_index] = i;
 	}
 }
 
-static void RadixSortPass(u32* codes, u32* source_order, u32* result_order, u32* prefix_sum, u32 offset, u32 count) {
+static void MdtiRadixSortPass(u32* codes, u32* source_order, u32* result_order, u32* prefix_sum, u32 offset, u32 count) {
 	for (u32 i = 0; i < count; i += 1) {
 		u32 order_i = source_order[i];
 		u32 new_index = prefix_sum[(codes[order_i] >> offset) & 0x7FF]++;
@@ -181,7 +187,7 @@ static void RadixSortPass(u32* codes, u32* source_order, u32* result_order, u32*
 	}
 }
 
-static void RadixSort32(u32* codes, u32* order, u32* order_swap, u32 count) {
+static void MdtiRadixSort32(u32* codes, u32* order, u32* order_swap, u32 count) {
 	u32 prefix_sum[1024 * 5] = {};
 	for (u32 i = 0; i < count; i += 1) {
 		u32 code = codes[i];
@@ -190,19 +196,44 @@ static void RadixSort32(u32* codes, u32* order, u32* order_swap, u32 count) {
 		prefix_sum[((code >> 22)        ) + 4096] += 1;
 	}
 	
-	RadixSortComputePrefixSum(prefix_sum +    0, prefix_sum + 2048);
-	RadixSortComputePrefixSum(prefix_sum + 2048, prefix_sum + 4096);
-	RadixSortComputePrefixSum(prefix_sum + 4096, prefix_sum + 5120);
+	MdtiRadixSortComputePrefixSum(prefix_sum +    0, prefix_sum + 2048);
+	MdtiRadixSortComputePrefixSum(prefix_sum + 2048, prefix_sum + 4096);
+	MdtiRadixSortComputePrefixSum(prefix_sum + 4096, prefix_sum + 5120);
 	
-	RadixSortFirstPass(codes, order, prefix_sum, count);
-	RadixSortPass(codes, order, order_swap, prefix_sum + 2048, 11, count);
-	RadixSortPass(codes, order_swap, order, prefix_sum + 4096, 22, count);
+	MdtiRadixSortFirstPass(codes, order, prefix_sum, count);
+	MdtiRadixSortPass(codes, order, order_swap, prefix_sum + 2048, 11, count);
+	MdtiRadixSortPass(codes, order_swap, order, prefix_sum + 4096, 22, count);
 }
 
-struct MeshletBuildTriangleRange {
-	u32 offset = 0;
-	u32 count  = 0;
-};
+static void MdtiClearVertexUsageMask(u8* is_vertex_used, const u32* meshlet_vertex_indices, u32 meshlet_vertex_count) {
+	for (u32 vertex_index = 0; vertex_index < meshlet_vertex_count; vertex_index += 1) {
+		is_vertex_used[meshlet_vertex_indices[vertex_index]] = 0xFF;
+	}
+}
+
+static void MdtiAddTriangleToMeshlet(const u32* indices, u32 triangle_index, u32 target_triangle_count, u32 target_vertex_count, u8* is_vertex_used, u32* meshlet_vertex_indices, u32& meshlet_triangle_count, u32& meshlet_vertex_count, u32& meshlet_count) {
+	u32 i0 = indices[triangle_index * 3 + 0];
+	u32 i1 = indices[triangle_index * 3 + 1];
+	u32 i2 = indices[triangle_index * 3 + 2];
+	
+	u8 is_used_0 = is_vertex_used[i0];
+	u8 is_used_1 = is_vertex_used[i1];
+	u8 is_used_2 = is_vertex_used[i2];
+	
+	u32 new_vertex_count = (is_used_0 == 0xFF ? 1u : 0u) + (is_used_1 == 0xFF ? 1u : 0u) + (is_used_2 == 0xFF ? 1u : 0u);
+	if (meshlet_triangle_count + 1 > target_triangle_count || meshlet_vertex_count + new_vertex_count > target_vertex_count) {
+		MdtiClearVertexUsageMask(is_vertex_used, meshlet_vertex_indices, meshlet_vertex_count);
+		meshlet_vertex_count   = 0;
+		meshlet_triangle_count = 0;
+		meshlet_count         += 1;
+	}
+	
+	if (is_used_0 == 0xFF) { is_used_0 = (u8)meshlet_vertex_count++; meshlet_vertex_indices[is_used_0] = i0; is_vertex_used[i0] = is_used_0; }
+	if (is_used_1 == 0xFF) { is_used_1 = (u8)meshlet_vertex_count++; meshlet_vertex_indices[is_used_1] = i1; is_vertex_used[i1] = is_used_1; }
+	if (is_used_2 == 0xFF) { is_used_2 = (u8)meshlet_vertex_count++; meshlet_vertex_indices[is_used_2] = i2; is_vertex_used[i2] = is_used_2; }
+	
+	meshlet_triangle_count += 1;
+}
 
 static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocatorCallbacks* alloc, u32 target_triangle_count, u32 target_vertex_count) {
 	MDT_PROFILER_SCOPE("MdtiBuildMeshlets");
@@ -227,6 +258,8 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 	u32* build_scratch_4 = MdtiAllocate<u32>(alloc, triangle_count);
 	
 	
+	// Sort triangles once and then reuse the ordering information
+	// as in "Bonsai: Rapid Bounding Volume Hierarchy Generation using Mini Trees".
 	for (u32 i = 0; i < triangle_count; i += 1) {
 		u32 i0 = mesh.indices[i * 3 + 0];
 		u32 i1 = mesh.indices[i * 3 + 1];
@@ -258,9 +291,9 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 	}
 	
 	// TODO: Build meshlets for each geometry separately.
-	RadixSort32(build_scratch_1, build_scratch_0, build_scratch_4, triangle_count);
-	RadixSort32(build_scratch_2, build_scratch_1, build_scratch_4, triangle_count);
-	RadixSort32(build_scratch_3, build_scratch_2, build_scratch_4, triangle_count);
+	MdtiRadixSort32(build_scratch_1, build_scratch_0, build_scratch_4, triangle_count);
+	MdtiRadixSort32(build_scratch_2, build_scratch_1, build_scratch_4, triangle_count);
+	MdtiRadixSort32(build_scratch_3, build_scratch_2, build_scratch_4, triangle_count);
 	u32* triangle_order[3] = { build_scratch_0, build_scratch_1, build_scratch_2 };
 	
 	
@@ -268,7 +301,7 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 	auto* meshlet_triangles     = result.meshlet_triangles;
 	
 	u32 stack_size = 0;
-	MeshletBuildTriangleRange stack[128];
+	MdtiMeshletBuildTriangleRange stack[128];
 	stack[stack_size++] = { 0, triangle_count };
 	
 	while (stack_size != 0) {
@@ -301,10 +334,8 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 				
 				meshlet_triangles[meshlet_triangle_count++] = { is_used_0, is_used_1, is_used_2 };
 			}
+			MdtiClearVertexUsageMask(is_vertex_used, meshlet_vertex_indices, meshlet_vertex_count);
 			
-			for (u32 vertex_index = 0; vertex_index < meshlet_vertex_count; vertex_index += 1) {
-				is_vertex_used[meshlet_vertex_indices[vertex_index]] = 0xFF;
-			}
 			
 			if (is_valid_meshlet) {
 				MdtMeshlet meshlet = {};
@@ -324,12 +355,21 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 		auto full_aabb_min = MdtVector3{ +FLT_MAX, +FLT_MAX, +FLT_MAX };
 		auto full_aabb_max = MdtVector3{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
 		
+		// Use the number of meshlets on each side of the split to compute SAH instead of the number of triangles
+		// as in "Memory-Efficient Bounding Volume Hierarchies with Merged Nodes for Hardware Ray Tracing". 
+		// This heuristic is expensive, so only switch to it when we're close to the leaves of the tree.
+		bool use_meshlet_count_for_sah = range.count <= target_triangle_count * MDT_MESHLET_GROUP_SIZE;
+		
 		u32 split_axis  = 0;
 		u32 split_index = 0;
 		float split_sah = FLT_MAX;
 		for (u32 axis = 0; axis < 3; axis += 1) {
 			u32* order = triangle_order[axis] + range.offset;
 			float* right_sweep_sah = (float*)(build_scratch_3 + range.offset);
+			
+			u32 right_meshlet_vertex_count   = 0;
+			u32 right_meshlet_triangle_count = 0;
+			u32 right_meshlet_count          = 0;
 			
 			auto right_sweep_min = MdtVector3{ +FLT_MAX, +FLT_MAX, +FLT_MAX };
 			auto right_sweep_max = MdtVector3{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
@@ -341,9 +381,21 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 				right_sweep_min = MdtiVectorMin(right_sweep_min, triangle_aabb.min);
 				right_sweep_max = MdtiVectorMax(right_sweep_max, triangle_aabb.max);
 				
+				if (use_meshlet_count_for_sah) {
+					MdtiAddTriangleToMeshlet(mesh.indices, triangle_index, target_triangle_count, target_vertex_count, is_vertex_used, meshlet_vertex_indices, right_meshlet_triangle_count, right_meshlet_vertex_count, right_meshlet_count);
+				} else {
+					right_meshlet_count += 1;
+				}
+				
 				auto extent = right_sweep_max - right_sweep_min;
-				right_sweep_sah[index] = (extent.x * extent.y + extent.y * extent.z + extent.z * extent.x) * (float)i;
+				right_sweep_sah[index] = (extent.x * extent.y + extent.y * extent.z + extent.z * extent.x) * (float)(right_meshlet_count + (right_meshlet_triangle_count ? 1u : 0u));
 			}
+			MdtiClearVertexUsageMask(is_vertex_used, meshlet_vertex_indices, right_meshlet_vertex_count);
+			
+			
+			u32 left_meshlet_vertex_count   = 0;
+			u32 left_meshlet_triangle_count = 0;
+			u32 left_meshlet_count          = 0;
 			
 			auto left_sweep_min = MdtVector3{ +FLT_MAX, +FLT_MAX, +FLT_MAX };
 			auto left_sweep_max = MdtVector3{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
@@ -354,10 +406,15 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 				left_sweep_min = MdtiVectorMin(left_sweep_min, triangle_aabb.min);
 				left_sweep_max = MdtiVectorMax(left_sweep_max, triangle_aabb.max);
 				
-				auto extent = left_sweep_max - left_sweep_min;
-				float left_sah = (extent.x * extent.y + extent.y * extent.z + extent.z * extent.x) * (float)(index + 1);
+				if (use_meshlet_count_for_sah) {
+					MdtiAddTriangleToMeshlet(mesh.indices, triangle_index, target_triangle_count, target_vertex_count, is_vertex_used, meshlet_vertex_indices, left_meshlet_triangle_count, left_meshlet_vertex_count, left_meshlet_count);
+				} else {
+					left_meshlet_count += 1;
+				}
 				
-				// TODO: Count the number of meshlets on each side of the split instead of the number of triangles.
+				auto extent = left_sweep_max - left_sweep_min;
+				float left_sah = (extent.x * extent.y + extent.y * extent.z + extent.z * extent.x) * (float)(left_meshlet_count + (left_meshlet_triangle_count ? 1u : 0u));
+				
 				float right_sah = right_sweep_sah[index];
 				float total_sah = left_sah + right_sah;
 				
@@ -367,6 +424,8 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 					split_index = index + 1;
 				}
 			}
+			MdtiClearVertexUsageMask(is_vertex_used, meshlet_vertex_indices, left_meshlet_vertex_count);
+			
 			
 			full_aabb_min = MdtiVectorMin(full_aabb_min, MdtiVectorMin(left_sweep_min, right_sweep_min));
 			full_aabb_max = MdtiVectorMax(full_aabb_max, MdtiVectorMax(left_sweep_max, right_sweep_max));
