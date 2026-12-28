@@ -9,6 +9,8 @@
 // - Michael Herf. 2001. Radix Tricks. https://stereopsis.com/radix.html
 // - P. Ganestam, R. Barringer, M. Doggett, and T. Akenine-Möller. 2015. Bonsai: Rapid Bounding Volume Hierarchy Generation using Mini Trees.
 // - JACOB HAYDEL, ANDREW KENSLER, ERIK BRUNVAND, CEM YUKSEL. 2026. Memory-Efficient Bounding Volume Hierarchies with Merged Nodes for Hardware Ray Tracing.
+// - Sean Eron Anderson. 2005. Bit Twiddling Hacks. https://graphics.stanford.edu/~seander/bithacks.html.
+// - Wang Yi. 2021. wyhash32. https://github.com/wangyi-fudan/wyhash/blob/master/wyhash32.h.
 //
 
 namespace MeshDecimationToolsInternal
@@ -54,6 +56,31 @@ static MdtAllocatorCallbacks MdtiInitializeAllocator(const MdtSystemCallbacks* c
 }
 
 
+//
+// Based on wyhash32 by Wang Yi (public domain).
+// https://github.com/wangyi-fudan/wyhash/blob/master/wyhash32.h
+//
+static void MdtiWyMix32(u32& a, u32& b) {
+	u64 c = (u64)(a ^ 0x53C5CA59u) * (u64)(b ^ 0x74743C1Bu);
+	a = (u32)(c >>  0);
+	b = (u32)(c >> 32);
+}
+
+static u32 MdtiWyHash32x3(u32 a, u32 b, u32 c) {
+	MdtiWyMix32(a, b);
+	a ^= c;
+	b ^= c;
+	MdtiWyMix32(a, b);
+	return a ^ b;
+}
+
+struct MdtiHashTable32 {
+	u32* data = nullptr;
+	u32 capacity = 0;
+	u32 count    = 0;
+};
+
+
 struct MdtiAabb3 {
 	MdtVector3 min;
 	MdtVector3 max;
@@ -64,6 +91,20 @@ struct MdtiVector3u {
 	u32 y = 0;
 	u32 z = 0;
 };
+
+//
+// Based on "Bit Twiddling Hacks" By Sean Eron Anderson
+// https://graphics.stanford.edu/~seander/bithacks.html
+//
+static u32 MdtiRoundUpToPowerOfTwo(u32 v) {
+	v -= 1u;
+	v |= v >> 1u;
+	v |= v >> 2u;
+	v |= v >> 4u;
+	v |= v >> 8u;
+	v |= v >> 16u;
+	return v + 1u;
+}
 
 static u32 MdtiDivideAndRoundUp(u32 numerator, u32 denominator) {
 	return (numerator + denominator - 1) / denominator;
@@ -105,15 +146,50 @@ static MdtVector3 operator- (const MdtVector3& lh, const MdtVector3& rh) {
 struct alignas(64) MdtiMesh {
 	float* vertices = nullptr;
 	u32*   indices  = nullptr;
+	u32*   vertex_to_position_index = nullptr;
 	u32    vertex_count        = 0;
 	u32    index_count         = 0;
 	u32    vertex_stride_bytes = 0;
-	u32    padding[8] = {};
+	u32    padding[6] = {};
 };
 
 static MdtVector3& MdtiLoadPosition(float* vertices, u32 vertex_stride_bytes, u32 index) {
 	return *(MdtVector3*)((u8*)vertices + index * vertex_stride_bytes);
 }
+
+static u32 MdtiComputePositionHash(u32* p) {
+	u32 x = p[0];
+	u32 y = p[1];
+	u32 z = p[2];
+	
+	x = x == 0x80000000u ? 0 : x;
+	y = y == 0x80000000u ? 0 : y;
+	z = z == 0x80000000u ? 0 : z;
+	return MdtiWyHash32x3(x, y, z);
+}
+
+static u32 MdtiHashTableAddVertex32(MdtiHashTable32& table, float* vertices, u32 vertex_stride_bytes, u32 vertex_index) {
+	u32 mask = table.capacity - 1;
+	u32 hash = MdtiComputePositionHash((u32*)&MdtiLoadPosition(vertices, vertex_stride_bytes, vertex_index));
+	
+	auto p0 = MdtiLoadPosition(vertices, vertex_stride_bytes, vertex_index);
+	for (u32 psl = 0, index = hash & mask; psl <= mask; psl += 1, index = (index + psl) & mask) {
+		u32 existing_index = table.data[index];
+		if (existing_index == u32_max) {
+			table.count += 1;
+			table.data[index] = vertex_index;
+			return vertex_index;
+		}
+		
+		auto p1 = MdtiLoadPosition(vertices, vertex_stride_bytes, existing_index);
+		if (p0.x == p1.x && p0.y == p1.y && p0.z == p1.z) {
+			return existing_index;
+		}
+	}
+	
+	return u32_max;
+}
+
 
 static MdtiMesh MdtiCreateMesh(MdtAllocatorCallbacks* alloc, const MdtTriangleMeshDesc& source_mesh_desc) {
 	MDT_PROFILER_SCOPE("MdtiCreateMesh");
@@ -132,18 +208,50 @@ static MdtiMesh MdtiCreateMesh(MdtAllocatorCallbacks* alloc, const MdtTriangleMe
 	mesh.vertices            = MdtiAllocate<float>(alloc, source_vertex_count * (source_mesh_desc.vertex_stride_bytes / sizeof(float)));
 	mesh.indices             = MdtiAllocate<u32>(alloc, source_index_count);
 	mesh.vertex_count        = source_vertex_count;
-	mesh.index_count         = source_index_count;
 	mesh.vertex_stride_bytes = source_mesh_desc.vertex_stride_bytes;
+	mesh.vertex_to_position_index = MdtiAllocate<u32>(alloc, source_vertex_count);
 	
-	for (u32 geometry_index = 0, result_vertex_offset = 0, result_index_offset = 0; geometry_index < source_mesh_desc.geometry_desc_count; geometry_index += 1) {
+	for (u32 geometry_index = 0, result_vertex_offset = 0; geometry_index < source_mesh_desc.geometry_desc_count; geometry_index += 1) {
 		auto& geometry_desc = source_mesh_desc.geometry_descs[geometry_index];
 		
 		memcpy((u8*)mesh.vertices + result_vertex_offset * mesh.vertex_stride_bytes, geometry_desc.vertices, geometry_desc.vertex_count * mesh.vertex_stride_bytes);
 		result_vertex_offset += geometry_desc.vertex_count;
-		
-		memcpy(mesh.indices + result_index_offset, geometry_desc.indices, geometry_desc.index_count * sizeof(u32));
-		result_index_offset += geometry_desc.index_count;
 	}
+	
+	
+	MdtiHashTable32 hash_table;
+	hash_table.capacity = MdtiRoundUpToPowerOfTwo(mesh.vertex_count * 100u / 75u);
+	hash_table.data  = MdtiAllocateMemset<u32>(alloc, hash_table.capacity, 0xFF);
+	hash_table.count = 0;
+	
+	for (u32 i = 0; i < mesh.vertex_count; i += 1) {
+		mesh.vertex_to_position_index[i] = MdtiHashTableAddVertex32(hash_table, mesh.vertices, mesh.vertex_stride_bytes, i);
+	}
+	MdtiDeallocate(alloc, hash_table.data);
+	
+	
+	u32 result_index_offset = 0;
+	for (u32 geometry_index = 0; geometry_index < source_mesh_desc.geometry_desc_count; geometry_index += 1) {
+		auto& geometry_desc = source_mesh_desc.geometry_descs[geometry_index];
+		
+		for (u32 i = 0; i < geometry_desc.index_count; i += 3) {
+			u32 i0 = geometry_desc.indices[i + 0];
+			u32 i1 = geometry_desc.indices[i + 1];
+			u32 i2 = geometry_desc.indices[i + 2];
+			
+			u32 pi0 = mesh.vertex_to_position_index[i0];
+			u32 pi1 = mesh.vertex_to_position_index[i1];
+			u32 pi2 = mesh.vertex_to_position_index[i2];
+			
+			if (pi0 != pi1 && pi1 != pi2 && pi2 != pi0) {
+				mesh.indices[result_index_offset++] = i0;
+				mesh.indices[result_index_offset++] = i1;
+				mesh.indices[result_index_offset++] = i2;
+			}
+		}
+	}
+	mesh.index_count = result_index_offset;
+	
 	
 	return mesh;
 }
@@ -226,6 +334,10 @@ static void MdtiAddTriangleToMeshlet(const u32* indices, u32 triangle_index, u32
 		meshlet_vertex_count   = 0;
 		meshlet_triangle_count = 0;
 		meshlet_count         += 1;
+		
+		is_used_0 = 0xFF;
+		is_used_1 = 0xFF;
+		is_used_2 = 0xFF;
 	}
 	
 	if (is_used_0 == 0xFF) { is_used_0 = (u8)meshlet_vertex_count++; meshlet_vertex_indices[is_used_0] = i0; is_vertex_used[i0] = is_used_0; }
@@ -311,9 +423,11 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 			u32 meshlet_vertex_count   = 0;
 			u32 meshlet_triangle_count = 0;
 			
+			u32* order = triangle_order[0] + range.offset;
+			
 			bool is_valid_meshlet = true;
-			for (u32 i = range.offset; i < range.offset + range.count; i += 1) {
-				u32 triangle_index = triangle_order[0][i];
+			for (u32 i = 0; i < range.count; i += 1) {
+				u32 triangle_index = order[i];
 				u32 i0 = mesh.indices[triangle_index * 3 + 0];
 				u32 i1 = mesh.indices[triangle_index * 3 + 1];
 				u32 i2 = mesh.indices[triangle_index * 3 + 2];
@@ -471,7 +585,6 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 				scratch_order[output_index] = triangle_index;
 			}
 			
-			// TODO: Swap the pointers.
 			memcpy(order, scratch_order, range.count * sizeof(u32));
 		}
 		
@@ -549,6 +662,7 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 		meshlet.coarser_level_meshlet_group_index = 0;
 	}
 	
+	
 	return result;
 }
 
@@ -583,6 +697,7 @@ void MdtBuildContinuousLod(const MdtContinuousLodBuildInputs* inputs, MdtContinu
 	result->level_count                = 1;
 	
 	MdtiDeallocate(&alloc, mesh.indices);
+	MdtiDeallocate(&alloc, mesh.vertex_to_position_index);
 }
 
 void MdtFreeContinuousLodBuildResult(const MdtContinuousLodBuildResult* result, const MdtSystemCallbacks* callbacks) {
