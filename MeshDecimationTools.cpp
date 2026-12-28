@@ -257,10 +257,17 @@ static MdtiMesh MdtiCreateMesh(MdtAllocatorCallbacks* alloc, const MdtTriangleMe
 }
 
 struct MdtiMeshletBuildResult {
-	MdtMeshletGroup*    meshlet_groups         = nullptr;
-	MdtMeshlet*         meshlets               = nullptr;
+	u32* meshlet_group_meshlet_indices = nullptr;
+	u32* meshlet_group_prefix_sum      = nullptr;
+	
+	u32* meshlet_triangles_prefix_sum      = nullptr;
+	u32* meshlet_vertex_indices_prefix_sum = nullptr;
+	
 	MdtMeshletTriangle* meshlet_triangles      = nullptr;
 	u32*                meshlet_vertex_indices = nullptr;
+	
+	MdtMeshletGroup*    meshlet_groups = nullptr;
+	MdtMeshlet*         meshlets       = nullptr;
 	
 	u32 meshlet_group_count    = 0;
 	u32 meshlet_count          = 0;
@@ -380,10 +387,11 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 	u32 triangle_count = mesh.index_count / 3;
 	
 	MdtiMeshletBuildResult result = {};
-	result.meshlets               = MdtiAllocate<MdtMeshlet>(alloc, triangle_count); // TODO: Reduce the size of this allocation.
-	result.meshlet_triangles      = MdtiAllocate<MdtMeshletTriangle>(alloc, triangle_count);
-	result.meshlet_vertex_indices = MdtiAllocate<u32>(alloc, triangle_count * 3);
-	result.meshlet_count          = 0;
+	result.meshlet_triangles_prefix_sum      = MdtiAllocate<u32>(alloc, triangle_count);
+	result.meshlet_vertex_indices_prefix_sum = MdtiAllocate<u32>(alloc, triangle_count);
+	result.meshlet_triangles                 = MdtiAllocate<MdtMeshletTriangle>(alloc, triangle_count);
+	result.meshlet_vertex_indices            = MdtiAllocate<u32>(alloc, triangle_count * 3);
+	result.meshlet_count                     = 0;
 	
 	u8* is_vertex_used   = MdtiAllocateMemset<u8>(alloc, mesh.vertex_count, 0xFF);
 	auto* triangle_aabbs = MdtiAllocate<MdtiAabb3>(alloc, triangle_count);
@@ -476,15 +484,12 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 			
 			
 			if (is_valid_meshlet) {
-				MdtMeshlet meshlet = {};
-				meshlet.begin_vertex_indices_index    = (u32)(meshlet_vertex_indices - result.meshlet_vertex_indices);
-				meshlet.begin_meshlet_triangles_index = (u32)(meshlet_triangles      - result.meshlet_triangles);
-				meshlet.end_vertex_indices_index      = meshlet.begin_vertex_indices_index    + meshlet_vertex_count;
-				meshlet.end_meshlet_triangles_index   = meshlet.begin_meshlet_triangles_index + meshlet_triangle_count;
-				result.meshlets[result.meshlet_count++] = meshlet;
-				
+				u32 meshlet_index = result.meshlet_count++;
 				meshlet_vertex_indices += meshlet_vertex_count;
 				meshlet_triangles      += meshlet_triangle_count;
+				
+				result.meshlet_triangles_prefix_sum[meshlet_index]      = (u32)(meshlet_triangles      - result.meshlet_triangles);
+				result.meshlet_vertex_indices_prefix_sum[meshlet_index] = (u32)(meshlet_vertex_indices - result.meshlet_vertex_indices);
 				continue;
 			}
 		}
@@ -619,11 +624,8 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 		stack[stack_size++] = { range.offset + split_index, range.count - split_index };
 	}
 	
-	if (result.meshlet_count != 0) {
-		auto& meshlet = result.meshlets[result.meshlet_count - 1];
-		result.meshlet_triangle_count = meshlet.end_meshlet_triangles_index;
-		result.vertex_indices_count   = meshlet.end_vertex_indices_index;
-	}
+	result.meshlet_triangle_count = (u32)(meshlet_triangles      - result.meshlet_triangles);
+	result.vertex_indices_count   = (u32)(meshlet_vertex_indices - result.meshlet_vertex_indices);
 	
 	
 	MdtiDeallocate(alloc, build_scratch_4);
@@ -634,32 +636,6 @@ static MdtiMeshletBuildResult MdtiBuildMeshlets(const MdtiMesh& mesh, MdtAllocat
 	MdtiDeallocate(alloc, triangle_aabbs);
 	MdtiDeallocate(alloc, is_vertex_used);
 	
-	
-	for (u32 meshlet_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
-		auto& meshlet = result.meshlets[meshlet_index];
-		
-		auto meshlet_aabb_min = MdtVector3{ +FLT_MAX, +FLT_MAX, +FLT_MAX };
-		auto meshlet_aabb_max = MdtVector3{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
-		
-		for (u32 i = meshlet.begin_vertex_indices_index; i < meshlet.end_vertex_indices_index; i += 1) {
-			u32 index = result.meshlet_vertex_indices[i];
-			
-			auto& position = MdtiLoadPosition(mesh.vertices, mesh.vertex_stride_bytes, index);
-			meshlet_aabb_min = MdtiVectorMin(meshlet_aabb_min, position);
-			meshlet_aabb_max = MdtiVectorMax(meshlet_aabb_max, position);
-		}
-		
-		meshlet.aabb_min = meshlet_aabb_min;
-		meshlet.aabb_max = meshlet_aabb_max;
-		
-		meshlet.current_level_error_metric.aabb_min = meshlet_aabb_min;
-		meshlet.current_level_error_metric.aabb_max = meshlet_aabb_max;
-		meshlet.current_level_error_metric.error    = 0.f;
-		meshlet.current_level_meshlet_group_index   = u32_max;
-		
-		meshlet.geometry_index = 0;
-	}
-	
 	return result;
 }
 
@@ -667,13 +643,14 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 	MDT_PROFILER_SCOPE("MdtiBuildMeshletGroups");
 	
 	u32* meshlet_list_around_vertex_prefix_sum = MdtiAllocateMemset<u32>(alloc, mesh.vertex_count);
-	for (u32 meshlet_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
-		auto& meshlet = result.meshlets[meshlet_index];
+	for (u32 meshlet_index = 0, begin_vertex_indices_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
+		u32 end_vertex_indices_index = result.meshlet_vertex_indices_prefix_sum[meshlet_index];
 		
-		for (u32 i = meshlet.begin_vertex_indices_index; i < meshlet.end_vertex_indices_index; i += 1) {
+		for (u32 i = begin_vertex_indices_index; i < end_vertex_indices_index; i += 1) {
 			u32 index = result.meshlet_vertex_indices[i];
 			meshlet_list_around_vertex_prefix_sum[index] += 1;
 		}
+		begin_vertex_indices_index = end_vertex_indices_index;
 	}
 	
 	u32 meshlet_list_prefix_sum = 0;
@@ -688,24 +665,25 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 	}
 	
 	u32* meshlet_list_around_vertex = MdtiAllocate<u32>(alloc, meshlet_list_prefix_sum);
-	for (u32 meshlet_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
-		auto& meshlet = result.meshlets[meshlet_index];
+	for (u32 meshlet_index = 0, begin_vertex_indices_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
+		u32 end_vertex_indices_index = result.meshlet_vertex_indices_prefix_sum[meshlet_index];
 		
-		for (u32 i = meshlet.begin_vertex_indices_index; i < meshlet.end_vertex_indices_index; i += 1) {
+		for (u32 i = begin_vertex_indices_index; i < end_vertex_indices_index; i += 1) {
 			u32 index = result.meshlet_vertex_indices[i];
 			if (is_vertex_used[index] != 0) {
 				meshlet_list_around_vertex[meshlet_list_around_vertex_prefix_sum[index]++] = meshlet_index;
 			}
 		}
+		begin_vertex_indices_index = end_vertex_indices_index;
 	}
 	MdtiDeallocate(alloc, is_vertex_used);
 	
 	
 	u32 max_meshlet_adjacency_count = 0;
-	for (u32 meshlet_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
-		auto& meshlet = result.meshlets[meshlet_index];
+	for (u32 meshlet_index = 0, begin_vertex_indices_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
+		u32 end_vertex_indices_index = result.meshlet_vertex_indices_prefix_sum[meshlet_index];
 		
-		for (u32 i = meshlet.begin_vertex_indices_index; i < meshlet.end_vertex_indices_index; i += 1) {
+		for (u32 i = begin_vertex_indices_index; i < end_vertex_indices_index; i += 1) {
 			u32 index = result.meshlet_vertex_indices[i];
 			
 			u32 begin_meshlet_index = index ? meshlet_list_around_vertex_prefix_sum[index - 1] : 0;
@@ -714,6 +692,7 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 			// Subtract one because we always filter out other_meshlet_index == meshlet_index.
 			max_meshlet_adjacency_count += MdtiMax(end_meshlet_index - begin_meshlet_index, 1u) - 1u;
 		}
+		begin_vertex_indices_index = end_vertex_indices_index;
 	}
 	
 	
@@ -722,11 +701,11 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 	u32* meshlet_adjacency_prefix_sum = MdtiAllocate<u32>(alloc, result.meshlet_count);
 	u32 meshlet_adjacency_count = 0;
 	
-	for (u32 meshlet_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
-		auto& meshlet = result.meshlets[meshlet_index];
+	for (u32 meshlet_index = 0, begin_vertex_indices_index = 0; meshlet_index < result.meshlet_count; meshlet_index += 1) {
+		u32 end_vertex_indices_index = result.meshlet_vertex_indices_prefix_sum[meshlet_index];
 		
 		u32 begin_meshlet_adjacency_index = meshlet_adjacency_count;
-		for (u32 i = meshlet.begin_vertex_indices_index; i < meshlet.end_vertex_indices_index; i += 1) {
+		for (u32 i = begin_vertex_indices_index; i < end_vertex_indices_index; i += 1) {
 			u32 index = result.meshlet_vertex_indices[i];
 			
 			u32 begin_meshlet_index = index ? meshlet_list_around_vertex_prefix_sum[index - 1] : 0;
@@ -751,6 +730,8 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 			meshlet_adjacency_index[meshlet_adjacency[i].meshlet_index] = u32_max;
 		}
 		meshlet_adjacency_prefix_sum[meshlet_index] = end_meshlet_adjacency_index;
+		
+		begin_vertex_indices_index = end_vertex_indices_index;
 	}
 	
 	MdtiDeallocate(alloc, meshlet_list_around_vertex);
@@ -822,9 +803,9 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 	
 	
 	result.meshlet_group_count = meshlet_group_count;
+	result.meshlets       = MdtiAllocate<MdtMeshlet>(alloc, result.meshlet_count);
 	result.meshlet_groups = MdtiAllocate<MdtMeshletGroup>(alloc, meshlet_group_count);
 	
-	auto* ordered_meshlets = MdtiAllocate<MdtMeshlet>(alloc, result.meshlet_count);
 	for (u32 meshlet_group_index = 0, begin_meshlet_index = 0; meshlet_group_index < meshlet_group_count; meshlet_group_index += 1) {
 		auto& meshlet_group = result.meshlet_groups[meshlet_group_index];
 		u32 end_meshlet_index = meshlet_group_prefix_sum[meshlet_group_index];
@@ -834,11 +815,38 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 		
 		for (u32 i = begin_meshlet_index; i < end_meshlet_index; i += 1) {
 			u32 meshlet_index = meshlet_group_meshlet_indices[i];
-			auto& meshlet = result.meshlets[meshlet_index];
-			ordered_meshlets[i] = meshlet;
 			
-			meshlet_group_aabb_min = MdtiVectorMin(meshlet_group_aabb_min, meshlet.aabb_min);
-			meshlet_group_aabb_max = MdtiVectorMax(meshlet_group_aabb_max, meshlet.aabb_max);
+			MdtMeshlet meshlet = {};
+			meshlet.begin_vertex_indices_index    = meshlet_index ? result.meshlet_vertex_indices_prefix_sum[meshlet_index - 1] : 0;
+			meshlet.end_vertex_indices_index      = result.meshlet_vertex_indices_prefix_sum[meshlet_index];
+			meshlet.begin_meshlet_triangles_index = meshlet_index ? result.meshlet_triangles_prefix_sum[meshlet_index - 1] : 0;
+			meshlet.end_meshlet_triangles_index   = result.meshlet_triangles_prefix_sum[meshlet_index];
+			
+			auto meshlet_aabb_min = MdtVector3{ +FLT_MAX, +FLT_MAX, +FLT_MAX };
+			auto meshlet_aabb_max = MdtVector3{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
+			
+			for (u32 j = meshlet.begin_vertex_indices_index; j < meshlet.end_vertex_indices_index; j += 1) {
+				u32 index = result.meshlet_vertex_indices[j];
+				
+				auto& position = MdtiLoadPosition(mesh.vertices, mesh.vertex_stride_bytes, index);
+				meshlet_aabb_min = MdtiVectorMin(meshlet_aabb_min, position);
+				meshlet_aabb_max = MdtiVectorMax(meshlet_aabb_max, position);
+			}
+			
+			meshlet.aabb_min = meshlet_aabb_min;
+			meshlet.aabb_max = meshlet_aabb_max;
+			
+			meshlet.current_level_error_metric.aabb_min = meshlet_aabb_min;
+			meshlet.current_level_error_metric.aabb_max = meshlet_aabb_max;
+			meshlet.current_level_error_metric.error    = 0.f;
+			meshlet.current_level_meshlet_group_index   = u32_max;
+			
+			meshlet.geometry_index = 0;
+			
+			meshlet_group_aabb_min = MdtiVectorMin(meshlet_group_aabb_min, meshlet_aabb_min);
+			meshlet_group_aabb_max = MdtiVectorMax(meshlet_group_aabb_max, meshlet_aabb_max);
+			
+			result.meshlets[i] = meshlet;
 		}
 		
 		meshlet_group.aabb_min = meshlet_group_aabb_min;
@@ -854,7 +862,7 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 		meshlet_group.level_of_detail_index = 0;
 		
 		for (u32 i = begin_meshlet_index; i < end_meshlet_index; i += 1) {
-			auto& meshlet = ordered_meshlets[i];
+			auto& meshlet = result.meshlets[i];
 			meshlet.coarser_level_error_metric        = meshlet_group.error_metric;
 			meshlet.coarser_level_meshlet_group_index = meshlet_group_index;
 		}
@@ -863,9 +871,6 @@ static void MdtiBuildMeshletGroups(const MdtiMesh& mesh, MdtAllocatorCallbacks* 
 	}
 	MdtiDeallocate(alloc, meshlet_group_prefix_sum);
 	MdtiDeallocate(alloc, meshlet_group_meshlet_indices);
-	MdtiDeallocate(alloc, result.meshlets);
-	
-	result.meshlets = ordered_meshlets;
 }
 
 } // namespace MeshDecimationToolsInternal
@@ -879,6 +884,11 @@ void MdtBuildContinuousLod(const MdtContinuousLodBuildInputs* inputs, MdtContinu
 	
 	auto meshlets = MdtiBuildMeshlets(mesh, &alloc, inputs->meshlet_target_triangle_count, inputs->meshlet_target_vertex_count);
 	MdtiBuildMeshletGroups(mesh, &alloc, meshlets);
+	
+	MdtiDeallocate(&alloc, meshlets.meshlet_group_meshlet_indices);
+	MdtiDeallocate(&alloc, meshlets.meshlet_group_prefix_sum);
+	MdtiDeallocate(&alloc, meshlets.meshlet_triangles_prefix_sum);
+	MdtiDeallocate(&alloc, meshlets.meshlet_vertex_indices_prefix_sum);
 	
 	auto* level = MdtiAllocate<MdtContinuousLodLevel>(&alloc, 1);
 	level->begin_meshlet_groups_index = 0;
