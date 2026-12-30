@@ -15,11 +15,15 @@
 
 namespace MeshDecimationToolsInternal
 {
+	
 using u8  = uint8_t;
+using s8  = int8_t;
+using u16 = uint16_t;
 using u32 = uint32_t;
 using s32 = int32_t;
 using u64 = uint64_t;
 
+constexpr static const u32 u16_max = 0xFFFFu;
 constexpr static const u32 u32_max = 0xFFFFFFFFu;
 
 
@@ -29,8 +33,8 @@ static T* MdtiAllocate(MdtAllocatorCallbacks* alloc, u32 count) {
 }
 
 template<typename T>
-static T* MdtiReallocate(MdtAllocatorCallbacks* alloc, T* old_memory_block, u32 count) {
-	return (T*)alloc->reallocate(old_memory_block, count * sizeof(T), alloc->user_data);
+static T* MdtiReallocate(MdtAllocatorCallbacks* alloc, T* old_memory_block, u32 count, u32 element_size = sizeof(T)) {
+	return (T*)alloc->reallocate(old_memory_block, count * element_size, alloc->user_data);
 }
 
 template<typename T>
@@ -79,8 +83,20 @@ static u32 MdtiWyHash32x3(u32 a, u32 b, u32 c) {
 	return a ^ b;
 }
 
-struct MdtiHashTable32 {
+static u32 MdtiWyHash32x2(u32 a, u32 b) {
+	MdtiWyMix32(a, b);
+	MdtiWyMix32(a, b);
+	return a ^ b;
+}
+
+struct MdtiPositionHashTable {
 	u32* data = nullptr;
+	u32 capacity = 0;
+	u32 count    = 0;
+};
+
+struct MdtiIndexHashTable {
+	u16* data = nullptr;
 	u32 capacity = 0;
 	u32 count    = 0;
 };
@@ -177,7 +193,7 @@ static u32 MdtiComputePositionHash(u32* p) {
 	return MdtiWyHash32x3(x, y, z);
 }
 
-static u32 MdtiHashTableAddVertex32(MdtiHashTable32& table, float* vertices, u32 vertex_stride_bytes, u32 vertex_index) {
+static u32 MdtiHashTableAddPosition(MdtiPositionHashTable& table, float* vertices, u32 vertex_stride_bytes, u32 vertex_index) {
 	u32 mask = table.capacity - 1;
 	u32 hash = MdtiComputePositionHash((u32*)&MdtiLoadPosition(vertices, vertex_stride_bytes, vertex_index));
 	
@@ -228,13 +244,13 @@ static MdtiMesh MdtiCreateMesh(MdtAllocatorCallbacks* alloc, const MdtTriangleMe
 	}
 	
 	
-	MdtiHashTable32 hash_table;
+	MdtiPositionHashTable hash_table;
 	hash_table.capacity = MdtiRoundUpToPowerOfTwo(mesh.vertex_count * 100u / 75u);
 	hash_table.data  = MdtiAllocateMemset<u32>(alloc, hash_table.capacity, 0xFF);
 	hash_table.count = 0;
 	
 	for (u32 i = 0; i < mesh.vertex_count; i += 1) {
-		mesh.vertex_to_position_index[i] = MdtiHashTableAddVertex32(hash_table, mesh.vertices, mesh.vertex_stride_bytes, i);
+		mesh.vertex_to_position_index[i] = MdtiHashTableAddPosition(hash_table, mesh.vertices, mesh.vertex_stride_bytes, i);
 	}
 	MdtiDeallocate(alloc, hash_table.data);
 	
@@ -274,11 +290,11 @@ struct MdtiMeshlet {
 	
 	u32 geometry_index = 0;
 	
-	u32 begin_vertex_indices_index    = 0;
-	u32 end_vertex_indices_index    = 0;
+	u32 begin_vertex_indices_index = 0;
+	u32 end_vertex_indices_index   = 0;
 	
 	u32 begin_meshlet_triangles_index = 0;
-	u32 end_meshlet_triangles_index = 0;
+	u32 end_meshlet_triangles_index   = 0;
 };
 
 struct MdtiMeshletGroup {
@@ -325,8 +341,7 @@ struct MdtiMeshletAdjacency {
 };
 
 static void MdtiRadixSortComputePrefixSum(u32* prefix_sum_begin, u32* prefix_sum_end) {
-	u32 prefix_sum = 0;
-	for (; prefix_sum_begin != prefix_sum_end; prefix_sum_begin += 1) {
+	for (u32 prefix_sum = 0; prefix_sum_begin != prefix_sum_end; prefix_sum_begin += 1) {
 		u32 count = *prefix_sum_begin;
 		*prefix_sum_begin = prefix_sum;
 		prefix_sum += count;
@@ -979,25 +994,403 @@ static void MdtiSortTrianglesByMeshletGroup(MdtiMesh& mesh, MdtAllocatorCallback
 	mesh.indices = indices;
 }
 
-static void MdtiDecimateMesh(MdtiMesh& mesh, MdtiClodBuildContext& context, u32 level_of_detail_index) {
+
+struct alignas(u32) MdtiDecimationMeshEdge {
+	u16 position_index_0 = 0;
+	u16 position_index_1 = 0;
+};
+
+struct MdtiDecimationMesh {
+	// Vertex/Position data:
+	u16 corner_vertex_index       [4096 * 3];
+	u16 corner_position_index     [4096 * 3];
+	u16 next_around_position      [4096 * 3];
+	u16 prev_around_position      [4096 * 3];
+	u16 position_corner_list_base [4096];
+	
+	// Edge data:
+	u16 corner_edge_index         [4096 * 3];
+	u16 next_around_edge          [4096 * 3];
+	u16 prev_around_edge          [4096 * 3];
+	u16 edge_corner_list_base     [4096 * 3];
+	MdtiDecimationMeshEdge edges  [4096 * 3];
+	
+	// Source mappings:
+	u32 source_mesh_vertex_indices  [4096];
+	u32 source_mesh_position_indices[4096];
+	u16 vertex_to_position_index    [4096];
+	u8  removed_face_mask           [4096];
+	u8  updated_vertex_mask         [4096];
+	u8  position_is_locked          [4096];
+	
+	// Transient state:
+	u16 collapse_position_edge_index[4096];
+	
+	u32 face_count     = 0;
+	u32 edge_count     = 0;
+	u32 vertex_count   = 0;
+	u32 position_count = 0;
+};
+static_assert(MDT_MAX_MESHLET_FACE_COUNT   * MDT_MESHLET_GROUP_SIZE <= 4096);
+static_assert(MDT_MAX_MESHLET_VERTEX_COUNT * MDT_MESHLET_GROUP_SIZE <= 4096);
+
+static MdtiVector3u MdtiComputeTriangleCornerIndices(u32 corner_index) {
+	u32 triangle_index     = (corner_index * 43691u) >> 17u; // corner_index / 3u
+	u32 base_corner_index  = triangle_index * 3;
+	u32 local_corner_index = corner_index - base_corner_index;
+	
+	MdtiVector3u result; 
+	result.x = corner_index + (s8)(0xFFFF02u >> (local_corner_index << 3)); // 0 -> +2, 1 -> -1, 2 -> -1
+	result.y = corner_index;
+	result.z = corner_index + (s8)(0xFE0101u >> (local_corner_index << 3)); // 0 -> +1, 1 -> +1, 2 -> -2
+	
+	return result;
+}
+
+static u32 MdtiEncodeEdge(u32 i0, u32 i1) {
+	return i0 < i1 ? i0 | (i1 << 16) : i1 | (i0 << 16);
+}
+
+static void MdtiCornerListInsert(u16 element_index, u16 corner_index, u16* next, u16* prev, u16* base) {
+	u16 corner_list_base = base[element_index];
+	if (corner_list_base == u16_max) {
+		base[element_index] = corner_index;
+		prev[corner_index] = corner_index;
+		next[corner_index] = corner_index;
+	} else {
+		next[prev[corner_list_base]] = corner_index;
+		prev[corner_index] = prev[corner_list_base];
+		next[corner_index] = corner_list_base;
+		prev[corner_list_base] = corner_index;
+	}
+}
+
+static void MdtiCornerListRemove(u16 element_index, u16 corner_index, u16* next, u16* prev, u16* base) {
+	u16 prev_corner_index = prev[corner_index];
+	u16 next_corner_index = next[corner_index];
+	
+	prev[next_corner_index] = prev_corner_index;
+	next[prev_corner_index] = next_corner_index;
+	
+	// Remove the element if it lost it's last corner.
+	base[element_index] = (prev_corner_index == corner_index) ? u16_max : prev_corner_index;
+}
+
+static void MdtiCornerListMerge(u16 base_index_0, u16 base_index_1, u16* next, u16* prev) {
+	u16 base_index_0_prev = prev[base_index_0];
+	u16 base_index_1_prev = prev[base_index_1];
+	
+	prev[base_index_0] = base_index_1_prev;
+	next[base_index_1_prev] = base_index_0;
+	
+	prev[base_index_1] = base_index_0_prev;
+	next[base_index_0_prev] = base_index_1;
+}
+
+template<typename Lambda>
+static void MdtiIterateCornerList(u16* next, u16 corner_list_base, Lambda&& lambda) {
+	u16 current_corner_index = corner_list_base;
+	do {
+		lambda((u16)current_corner_index);
+		current_corner_index = next[current_corner_index];
+	} while (current_corner_index != corner_list_base);
+}
+
+template<typename Lambda>
+static void MdtiIterateAdjacentEdgeCorners(u16 corner_list_base, Lambda&& lambda) {
+	auto corner_indices = MdtiComputeTriangleCornerIndices(corner_list_base);
+	lambda((u16)corner_indices.x); // Incoming edge.
+	lambda((u16)corner_indices.y); // Outgoing edge.
+}
+
+struct MdtiCollapseResult {
+	u32 removed_face_count = 0;
+	u16 remaining_position_index = u16_max;
+};
+
+static void MdtiMergeEdges(MdtiDecimationMesh* mesh, u16 marked_corner_index, u16 edge_corner_index) {
+	u16 existing_edge  = mesh->collapse_position_edge_index[mesh->corner_position_index[marked_corner_index]];
+	u16 candidate_edge = mesh->corner_edge_index[edge_corner_index];
+	
+	if (existing_edge != u16_max && existing_edge != candidate_edge) {
+		MdtiIterateCornerList(mesh->next_around_edge, edge_corner_index, [&](u16 corner_index) {
+			mesh->corner_edge_index[corner_index] = existing_edge;
+		});
+		
+		MdtiCornerListMerge(mesh->edge_corner_list_base[existing_edge], edge_corner_index, mesh->next_around_edge, mesh->prev_around_edge);
+		mesh->edge_corner_list_base[candidate_edge] = u16_max;
+	}
+}
+
+static MdtiCollapseResult MdtiPerformEdgeCollapse(MdtiDecimationMesh* mesh, u16 edge_index) {
+	u32 removed_face_count = 0;
+	
+	MdtiIterateCornerList(mesh->next_around_edge, mesh->edge_corner_list_base[edge_index], [&](u16 corner_index) {
+		auto corner_indices = MdtiComputeTriangleCornerIndices(corner_index);
+		
+		MdtiCornerListRemove(mesh->corner_position_index[corner_indices.x], (u16)corner_indices.x, mesh->next_around_position, mesh->prev_around_position, mesh->position_corner_list_base);
+		MdtiCornerListRemove(mesh->corner_position_index[corner_indices.y], (u16)corner_indices.y, mesh->next_around_position, mesh->prev_around_position, mesh->position_corner_list_base);
+		MdtiCornerListRemove(mesh->corner_position_index[corner_indices.z], (u16)corner_indices.z, mesh->next_around_position, mesh->prev_around_position, mesh->position_corner_list_base);
+		
+		// The current edge is getting removed anyway, no point in updating it's linked list.
+		// And it would require MdtiIterateCornerList to support removal while iterating, which is not needed anywhere else.
+		MdtiCornerListRemove(mesh->corner_edge_index[corner_indices.x], (u16)corner_indices.x, mesh->next_around_edge, mesh->prev_around_edge, mesh->edge_corner_list_base);
+		MdtiCornerListRemove(mesh->corner_edge_index[corner_indices.z], (u16)corner_indices.z, mesh->next_around_edge, mesh->prev_around_edge, mesh->edge_corner_list_base);
+		
+		mesh->removed_face_mask[corner_index / 3] = 1;
+		removed_face_count += 1;
+	});
+	mesh->edge_corner_list_base[edge_index] = u16_max; // Manually mark the edge removed since we didn't update the corner list.
+	
+	auto edge = mesh->edges[edge_index];
+	u16 base_index_0 = mesh->position_corner_list_base[edge.position_index_0];
+	u16 base_index_1 = mesh->position_corner_list_base[edge.position_index_1];
+	
+	u16 remaining_position_index = u16_max;
+	if (base_index_0 != u16_max && base_index_1 != u16_max) {
+		// Mark incoming and outgoing edges at position_0 on the opposite corner positions.
+		MdtiIterateCornerList(mesh->next_around_position, base_index_0, [&](u16 corner_index) {
+			auto corner_indices = MdtiComputeTriangleCornerIndices(corner_index);
+			mesh->collapse_position_edge_index[mesh->corner_position_index[corner_indices.x]] = mesh->corner_edge_index[corner_indices.x]; // Edge X->Y, mark on vertex X.
+			mesh->collapse_position_edge_index[mesh->corner_position_index[corner_indices.z]] = mesh->corner_edge_index[corner_indices.y]; // Edge Y->Z, mark on vertex Z.
+		});
+		
+		MdtiIterateCornerList(mesh->next_around_position, base_index_1, [&](u16 corner_index) {
+			mesh->corner_position_index[corner_index] = edge.position_index_0;
+			
+			// We've marked the ring 0 edges of position_0 on the corners X and Z,
+			// now check if the position_1 has any duplicate edges and merge them.
+			auto corner_indices = MdtiComputeTriangleCornerIndices(corner_index);
+			MdtiMergeEdges(mesh, (u16)corner_indices.x, (u16)corner_indices.x);
+			MdtiMergeEdges(mesh, (u16)corner_indices.z, (u16)corner_indices.y);
+			
+			MdtiIterateAdjacentEdgeCorners(corner_index, [&](u16 corner_index) {
+				auto& edge_0 = mesh->edges[mesh->corner_edge_index[corner_index]];
+				edge_0.position_index_0 = edge_0.position_index_0 == edge.position_index_1 ? edge.position_index_0 : edge_0.position_index_0;
+				edge_0.position_index_1 = edge_0.position_index_1 == edge.position_index_1 ? edge.position_index_0 : edge_0.position_index_1;
+			});
+		});
+		
+		// Clear the position to edge mapping.
+		MdtiIterateCornerList(mesh->next_around_position, base_index_0, [&](u16 corner_index) {
+			auto corner_indices = MdtiComputeTriangleCornerIndices(corner_index);
+			mesh->collapse_position_edge_index[mesh->corner_position_index[corner_indices.x]] = u16_max;
+			mesh->collapse_position_edge_index[mesh->corner_position_index[corner_indices.z]] = u16_max;
+		});
+		
+		MdtiCornerListMerge(base_index_0, base_index_1, mesh->next_around_position, mesh->prev_around_position);
+		mesh->position_corner_list_base[edge.position_index_1] = u16_max;
+		
+		remaining_position_index = edge.position_index_0;
+	} else if (base_index_0 != u16_max) {
+		remaining_position_index = edge.position_index_0;
+	} else if (base_index_1 != u16_max) {
+		remaining_position_index = edge.position_index_1;
+	}
+	
+	return { removed_face_count, remaining_position_index };
+}
+
+
+static float MdtiDecimateMesh(MdtiDecimationMesh* mesh) {
 	MDT_PROFILER_SCOPE("MdtiDecimateMesh");
 	
-	u32 begin_triangle_index = 0;
-	for (u32 meshlet_group_index = 0; meshlet_group_index < context.meshlet_group_count; meshlet_group_index += 1) {
+	s32 faces_to_remove = (s32)(mesh->face_count / 2u);
+	for (u16 edge_index = 0; edge_index < mesh->edge_count && faces_to_remove > 0; edge_index += 1) {
+		if (mesh->edge_corner_list_base[edge_index] == u16_max) continue;
+		
+		auto edge = mesh->edges[edge_index];
+		if (mesh->position_is_locked[edge.position_index_0] || mesh->position_is_locked[edge.position_index_1]) continue;
+		
+		auto collapse_result = MdtiPerformEdgeCollapse(mesh, edge_index);
+		faces_to_remove -= collapse_result.removed_face_count;
+		
+		if (collapse_result.remaining_position_index != u16_max) {
+			u16 corner_list_base = mesh->position_corner_list_base[collapse_result.remaining_position_index];
+			MdtiIterateCornerList(mesh->next_around_position, corner_list_base, [&](u16 corner_index) {
+				u16 vertex_index = mesh->corner_vertex_index[corner_index];
+				mesh->vertex_to_position_index[vertex_index] = collapse_result.remaining_position_index;
+				mesh->updated_vertex_mask[vertex_index] = 1;
+			});
+		}
+	}
+	
+	return 0.f;
+}
+
+static MdtiIndexHashTable MdtiCreateIndexHashTable(MdtAllocatorCallbacks* alloc, u32 capacity) {
+	MdtiIndexHashTable table;
+	table.capacity = MdtiRoundUpToPowerOfTwo(capacity * 100u / 75u);
+	table.data   = MdtiAllocate<u16>(alloc, table.capacity);
+	table.count  = 0;
+	return table;
+}
+
+static u16 MdtiHashTableAddIndex(MdtiIndexHashTable& table, u32* values, u32 value) {
+	u32 mask = table.capacity - 1;
+	u32 hash = MdtiWyHash32x2(value, 0);
+	
+	for (u32 psl = 0, index = hash & mask; psl <= mask; psl += 1, index = (index + psl) & mask) {
+		u16 existing_index = table.data[index];
+		if (existing_index == u16_max) {
+			u16 result_index = (u16)(table.count++);
+			values[result_index] = value;
+			table.data[index] = result_index;
+			return result_index;
+		}
+		
+		if (values[existing_index] == value) {
+			return existing_index;
+		}
+	}
+	
+	return u16_max;
+}
+
+struct MdtiDecimationMeshBuildContext {
+	MdtiIndexHashTable vertex_index_hash_table;
+	MdtiIndexHashTable position_index_hash_table;
+	MdtiIndexHashTable edge_hash_table;
+};
+
+static void MdtiBuildDecimationMesh(MdtAllocatorCallbacks* alloc, const MdtiMesh& mesh, MdtiDecimationMesh& dmesh, MdtiDecimationMeshBuildContext context, u32* is_position_locked, u32 begin_triangle_index, u32 end_triangle_index) {
+	MDT_PROFILER_SCOPE("MdtiBuildDecimationMesh");
+	
+	memset(context.vertex_index_hash_table.data,   0xFF, context.vertex_index_hash_table.capacity   * sizeof(u16));
+	memset(context.position_index_hash_table.data, 0xFF, context.position_index_hash_table.capacity * sizeof(u16));
+	memset(context.edge_hash_table.data,           0xFF, context.edge_hash_table.capacity           * sizeof(u16));
+	
+	for (u32 i = begin_triangle_index * 3; i < end_triangle_index * 3; i += 1) {
+		u32 vertex_index   = mesh.indices[i];
+		u32 position_index = mesh.vertex_to_position_index[vertex_index];
+		
+		u16 dmesh_vertex_index   = MdtiHashTableAddIndex(context.vertex_index_hash_table,   dmesh.source_mesh_vertex_indices,   vertex_index);
+		u16 dmesh_position_index = MdtiHashTableAddIndex(context.position_index_hash_table, dmesh.source_mesh_position_indices, position_index);
+		
+		u32 corner_index = i - begin_triangle_index * 3;
+		dmesh.corner_position_index[corner_index] = dmesh_position_index;
+		dmesh.corner_vertex_index[corner_index]   = dmesh_vertex_index;
+		dmesh.vertex_to_position_index[dmesh_vertex_index] = dmesh_position_index;
+	}
+	
+	u32 position_count = context.position_index_hash_table.count;
+	u32 face_count     = end_triangle_index - begin_triangle_index;
+	u32 index_count    = face_count * 3;
+	
+	for (u32 position_index = 0; position_index < position_count; position_index += 1) {
+		dmesh.position_is_locked[position_index] = is_position_locked[dmesh.source_mesh_position_indices[position_index]] == (u32_max - 1) ? 1 : 0;
+	}
+	
+	memset(dmesh.position_corner_list_base,    0xFF, position_count * sizeof(u16));
+	memset(dmesh.edge_corner_list_base,        0xFF, index_count    * sizeof(u16));
+	memset(dmesh.collapse_position_edge_index, 0xFF, position_count * sizeof(u16));
+	memset(dmesh.removed_face_mask,               0, face_count     * sizeof(u8));
+	
+	for (u32 i = 0; i < index_count; i += 3) {
+		u16 i0 = dmesh.corner_position_index[i + 0];
+		u16 i1 = dmesh.corner_position_index[i + 1];
+		u16 i2 = dmesh.corner_position_index[i + 2];
+		MDT_ASSERT(i0 != i1 && i1 != i2 && i2 != i0);
+		
+		u16 e0 = MdtiHashTableAddIndex(context.edge_hash_table, (u32*)dmesh.edges, MdtiEncodeEdge(i0, i1));
+		u16 e1 = MdtiHashTableAddIndex(context.edge_hash_table, (u32*)dmesh.edges, MdtiEncodeEdge(i1, i2));
+		u16 e2 = MdtiHashTableAddIndex(context.edge_hash_table, (u32*)dmesh.edges, MdtiEncodeEdge(i2, i0));
+		static_assert(sizeof(MdtiDecimationMeshEdge) == sizeof(u32));
+		
+		dmesh.corner_edge_index[i + 0] = e0;
+		dmesh.corner_edge_index[i + 1] = e1;
+		dmesh.corner_edge_index[i + 2] = e2;
+		
+		MdtiCornerListInsert(i0, (u16)(i + 0), dmesh.next_around_position, dmesh.prev_around_position, dmesh.position_corner_list_base);
+		MdtiCornerListInsert(i1, (u16)(i + 1), dmesh.next_around_position, dmesh.prev_around_position, dmesh.position_corner_list_base);
+		MdtiCornerListInsert(i2, (u16)(i + 2), dmesh.next_around_position, dmesh.prev_around_position, dmesh.position_corner_list_base);
+		
+		MdtiCornerListInsert(e0, (u16)(i + 0), dmesh.next_around_edge, dmesh.prev_around_edge, dmesh.edge_corner_list_base);
+		MdtiCornerListInsert(e1, (u16)(i + 1), dmesh.next_around_edge, dmesh.prev_around_edge, dmesh.edge_corner_list_base);
+		MdtiCornerListInsert(e2, (u16)(i + 2), dmesh.next_around_edge, dmesh.prev_around_edge, dmesh.edge_corner_list_base);
+	}
+	
+	dmesh.edge_count     = context.edge_hash_table.count;
+	dmesh.face_count     = face_count;
+	dmesh.vertex_count   = context.vertex_index_hash_table.count;
+	dmesh.position_count = context.position_index_hash_table.count;
+}
+
+static void MdtiCommitMeshEdits(MdtiMesh& mesh, const MdtiDecimationMesh& dmesh, u8* updated_vertex_mask, u32 begin_triangle_index) {
+	MDT_PROFILER_SCOPE("MdtiCommitMeshEdits");
+	
+	for (u32 dmesh_vertex_index = 0; dmesh_vertex_index < dmesh.vertex_count; dmesh_vertex_index += 1) {
+		if (dmesh.updated_vertex_mask[dmesh_vertex_index] == 0) continue;
+		
+		u32 vertex_index   = dmesh.source_mesh_vertex_indices[dmesh_vertex_index];
+		u32 position_index = dmesh.source_mesh_position_indices[dmesh.vertex_to_position_index[dmesh_vertex_index]];
+		
+		MdtiLoadPosition(mesh.vertices, mesh.vertex_stride_bytes, vertex_index) = MdtiLoadPosition(mesh.vertices, mesh.vertex_stride_bytes, position_index);
+		mesh.vertex_to_position_index[vertex_index] = position_index;
+		updated_vertex_mask[vertex_index] = 1;
+	}
+	
+	for (u32 dmesh_triangle_index = 0; dmesh_triangle_index < dmesh.face_count; dmesh_triangle_index += 1) {
+		u32 source_triangle_index = dmesh_triangle_index + begin_triangle_index;
+		
+		if (dmesh.removed_face_mask[dmesh_triangle_index]) {
+			mesh.indices[source_triangle_index * 3 + 0] = u32_max;
+			mesh.indices[source_triangle_index * 3 + 1] = u32_max;
+			mesh.indices[source_triangle_index * 3 + 2] = u32_max;
+		} else {
+			mesh.indices[source_triangle_index * 3 + 0] = dmesh.source_mesh_vertex_indices[dmesh.corner_vertex_index[dmesh_triangle_index * 3 + 0]];
+			mesh.indices[source_triangle_index * 3 + 1] = dmesh.source_mesh_vertex_indices[dmesh.corner_vertex_index[dmesh_triangle_index * 3 + 1]];
+			mesh.indices[source_triangle_index * 3 + 2] = dmesh.source_mesh_vertex_indices[dmesh.corner_vertex_index[dmesh_triangle_index * 3 + 2]];
+		}
+	}
+}
+
+static void MdtiDecimateMeshletGroups(MdtiMesh& mesh, MdtAllocatorCallbacks* alloc, const MdtiClodBuildContext& context, u8* updated_vertex_mask, u32 level_of_detail_index) {
+	MDT_PROFILER_SCOPE("MdtiDecimateMeshletGroups");
+	
+	u32* is_position_locked = MdtiAllocateMemset<u32>(alloc, mesh.vertex_count, 0xFF);
+	for (u32 meshlet_group_index = 0, begin_triangle_index = 0; meshlet_group_index < context.meshlet_group_count; meshlet_group_index += 1) {
 		u32 end_triangle_index = context.meshlet_group_triangle_prefix_sum[meshlet_group_index];
 		
-		for (u32 triangle_index = begin_triangle_index; triangle_index < end_triangle_index; triangle_index += 2) {
-			mesh.indices[triangle_index * 3 + 0] = u32_max;
-			mesh.indices[triangle_index * 3 + 1] = u32_max;
-			mesh.indices[triangle_index * 3 + 2] = u32_max;
+		for (u32 i = begin_triangle_index * 3; i < end_triangle_index * 3; i += 1) {
+			u32 position_index = mesh.vertex_to_position_index[mesh.indices[i]];
+			
+			u32 previous_group_index = is_position_locked[position_index];
+			if (previous_group_index == u32_max) {
+				is_position_locked[position_index] = meshlet_group_index;
+			} else if (previous_group_index != meshlet_group_index) {
+				is_position_locked[position_index] = u32_max - 1;
+			}
 		}
+		
+		begin_triangle_index = end_triangle_index;
+	}
+	
+	MdtiDecimationMeshBuildContext build_context;
+	build_context.vertex_index_hash_table   = MdtiCreateIndexHashTable(alloc, 4096);
+	build_context.position_index_hash_table = MdtiCreateIndexHashTable(alloc, 4096);
+	build_context.edge_hash_table           = MdtiCreateIndexHashTable(alloc, 4096 * 3);
+	
+	auto* dmesh = MdtiAllocate<MdtiDecimationMesh>(alloc, 1);
+	for (u32 meshlet_group_index = 0, begin_triangle_index = 0; meshlet_group_index < context.meshlet_group_count; meshlet_group_index += 1) {
+		u32 end_triangle_index = context.meshlet_group_triangle_prefix_sum[meshlet_group_index];
+		
+		MdtiBuildDecimationMesh(alloc, mesh, *dmesh, build_context, is_position_locked, begin_triangle_index, end_triangle_index);
+		MdtiDecimateMesh(dmesh);
+		MdtiCommitMeshEdits(mesh, *dmesh, updated_vertex_mask, begin_triangle_index);
 		
 		auto& meshlet_group = context.meshlet_groups[meshlet_group_index];
 		meshlet_group.error_metric.error = MdtiMax(meshlet_group.error_metric.error, (float)(level_of_detail_index + 1) * 0.125f);
 		
 		begin_triangle_index = end_triangle_index;
 	}
+	MdtiDeallocate(alloc, build_context.vertex_index_hash_table.data);
+	MdtiDeallocate(alloc, build_context.position_index_hash_table.data);
+	MdtiDeallocate(alloc, build_context.edge_hash_table.data);
+	MdtiDeallocate(alloc, dmesh);
+	MdtiDeallocate(alloc, is_position_locked);
 }
+
 
 static void MdtiCompactMesh(MdtiMesh& mesh, MdtiClodBuildContext& context) {
 	MDT_PROFILER_SCOPE("MdtiCompactMesh");
@@ -1020,10 +1413,31 @@ static void MdtiCompactMesh(MdtiMesh& mesh, MdtiClodBuildContext& context) {
 }
 
 template<typename T>
-static void MdtiReserveOutputArray(MdtAllocatorCallbacks* alloc, T*& memory_block, u32 new_count, u32& capacity) {
+static void MdtiReserveOutputArray(MdtAllocatorCallbacks* alloc, T*& memory_block, u32 new_count, u32& capacity, u32 element_size = sizeof(T)) {
 	if (new_count > capacity) {
 		capacity = new_count * 3 / 2;
-		memory_block = MdtiReallocate<T>(alloc, memory_block, capacity);
+		memory_block = MdtiReallocate<T>(alloc, memory_block, capacity, element_size);
+	}
+}
+
+static void MdtiAppendVertices(MdtiMesh& mesh, MdtAllocatorCallbacks* alloc, MdtContinuousLodBuildResult& build_result, u8* updated_vertex_mask, u32* vertex_to_output_vertex_index, u32& reserved_vertex_count) {
+	MDT_PROFILER_SCOPE("MdtiAppendVertices");
+	
+	u32 new_vertex_count = 0;
+	for (u32 vertex_index = 0; vertex_index < mesh.vertex_count; vertex_index += 1) {
+		new_vertex_count += updated_vertex_mask[vertex_index];
+	}
+	
+	MdtiReserveOutputArray(alloc, build_result.vertices, build_result.vertex_count + new_vertex_count, reserved_vertex_count, mesh.vertex_stride_bytes);
+	
+	for (u32 vertex_index = 0; vertex_index < mesh.vertex_count; vertex_index += 1) {
+		if (updated_vertex_mask[vertex_index] == 0) continue;
+		updated_vertex_mask[vertex_index] = 0;
+		
+		u32 output_vertex_index = build_result.vertex_count++;
+		vertex_to_output_vertex_index[vertex_index] = output_vertex_index;
+		
+		memcpy((u8*)build_result.vertices + mesh.vertex_stride_bytes * output_vertex_index, (u8*)mesh.vertices + mesh.vertex_stride_bytes * vertex_index, mesh.vertex_stride_bytes);
 	}
 }
 
@@ -1034,15 +1448,19 @@ static void MdtiWriteMeshletOutputArray(T* output_array, T* source_array, u32& o
 	output_begin_index = output_offset;
 	output_end_index   = output_offset + count;
 	
-	memcpy(output_array + output_offset, source_array + begin_index, count * sizeof(u32));
+	memcpy(output_array + output_offset, source_array + begin_index, count * sizeof(T));
 	output_offset += count;
 }
 
-static void MdtiAppendMeshletVertexIndicesAndTriangles(MdtAllocatorCallbacks* alloc, MdtiClodBuildContext& context, MdtContinuousLodBuildResult& build_result, u32& reserved_meshlet_vertex_index_count, u32& reserved_meshlet_triangle_count) {
+static void MdtiAppendMeshletVertexIndicesAndTriangles(MdtAllocatorCallbacks* alloc, MdtiClodBuildContext& context, MdtContinuousLodBuildResult& build_result, u32* vertex_to_output_vertex_index, u32& reserved_meshlet_vertex_index_count, u32& reserved_meshlet_triangle_count) {
 	MDT_PROFILER_SCOPE("MdtiAppendMeshletVertexIndicesAndTriangles");
 	
 	MdtiReserveOutputArray(alloc, build_result.meshlet_vertex_indices, build_result.meshlet_vertex_index_count + context.meshlet_vertex_index_count, reserved_meshlet_vertex_index_count);
 	MdtiReserveOutputArray(alloc, build_result.meshlet_triangles,      build_result.meshlet_triangle_count     + context.meshlet_triangle_count,     reserved_meshlet_triangle_count);
+	
+	for (u32 i = 0; i < context.meshlet_vertex_index_count; i += 1) {
+		context.meshlet_vertex_indices[i] = vertex_to_output_vertex_index[context.meshlet_vertex_indices[i]];
+	}
 	
 	u32 begin_vertex_indices_index    = 0;
 	u32 begin_meshlet_triangles_index = 0;
@@ -1137,6 +1555,11 @@ void MdtBuildContinuousLod(const MdtContinuousLodBuildInputs* inputs, MdtContinu
 	u32 reserved_meshlet_count              = 0;
 	u32 reserved_meshlet_vertex_index_count = 0;
 	u32 reserved_meshlet_triangle_count     = 0;
+	u32 reserved_vertex_count               = 0;
+	
+	u8*  updated_vertex_mask           = MdtiAllocateMemset<u8>(&alloc, mesh.vertex_count, 1);
+	u32* vertex_to_output_vertex_index = MdtiAllocate<u32>(&alloc, mesh.vertex_count);
+	MdtiAppendVertices(mesh, &alloc, build_result, updated_vertex_mask, vertex_to_output_vertex_index, reserved_vertex_count);
 	
 	MdtiPreviousClodLevel previous_level = {};
 	previous_level.meshlet_group_count = 1;
@@ -1149,11 +1572,12 @@ void MdtBuildContinuousLod(const MdtContinuousLodBuildInputs* inputs, MdtContinu
 		MdtiClodBuildContext context = {};
 		MdtiBuildMeshlets(mesh, &alloc, previous_level, inputs->meshlet_target_triangle_count, inputs->meshlet_target_vertex_count, context);
 		MdtiBuildMeshletGroups(mesh, &alloc, context);
-		MdtiAppendMeshletVertexIndicesAndTriangles(&alloc, context, build_result, reserved_meshlet_vertex_index_count, reserved_meshlet_triangle_count);
+		MdtiAppendMeshletVertexIndicesAndTriangles(&alloc, context, build_result, vertex_to_output_vertex_index, reserved_meshlet_vertex_index_count, reserved_meshlet_triangle_count);
 		MdtiSortTrianglesByMeshletGroup(mesh, &alloc, context);
 		bool is_last_level_of_detail = MdtiIsLastLevelOfDetail(mesh, inputs, context, previous_level, level_of_detail_index);
 		if (is_last_level_of_detail == false) {
-			MdtiDecimateMesh(mesh, context, level_of_detail_index);
+			MdtiDecimateMeshletGroups(mesh, &alloc, context, updated_vertex_mask, level_of_detail_index);
+			MdtiAppendVertices(mesh, &alloc, build_result, updated_vertex_mask, vertex_to_output_vertex_index, reserved_vertex_count);
 			MdtiCompactMesh(mesh, context);
 		} else {
 			MdtiFinilizeLastLevelOfDetailMeshletGroups(context);
@@ -1182,14 +1606,13 @@ void MdtBuildContinuousLod(const MdtContinuousLodBuildInputs* inputs, MdtContinu
 	}
 	MdtiDeallocate(&alloc, previous_level.meshlet_groups);
 	MdtiDeallocate(&alloc, previous_level.meshlet_group_prefix_sum);
-	
-	build_result.vertices     = mesh.vertices;
-	build_result.vertex_count = mesh.vertex_count;
-	
-	*result = build_result;
-	
+	MdtiDeallocate(&alloc, updated_vertex_mask);
+	MdtiDeallocate(&alloc, vertex_to_output_vertex_index);
+	MdtiDeallocate(&alloc, mesh.vertices);
 	MdtiDeallocate(&alloc, mesh.indices);
 	MdtiDeallocate(&alloc, mesh.vertex_to_position_index);
+	
+	*result = build_result;
 }
 
 void MdtFreeContinuousLodBuildResult(const MdtContinuousLodBuildResult* result, const MdtSystemCallbacks* callbacks) {
